@@ -320,10 +320,13 @@ class Tiny3XU:
         The firmware accepts writes it then ignores, so a write returning
         without error says nothing about whether the setting took.
         """
-        deadline, hits = time.monotonic() + timeout, 0
-        while time.monotonic() < deadline:
+        start, hits, switching = time.monotonic(), 0, False
+        # "unknown" means a change is in progress; leaving Group takes up to 3 s
+        while time.monotonic() - start < (max(timeout, 6) if switching else timeout):
             time.sleep(0.1)
-            hits = hits + 1 if self.decode_status()[key] == value else 0
+            got = self.decode_status()[key]
+            hits = hits + 1 if got == value else 0
+            switching = str(got).startswith("unknown") or hits > 0
             if hits >= 4:
                 return True
         return False

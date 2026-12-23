@@ -238,6 +238,8 @@ class Camera:
                     while woke and time.monotonic() < deadline:
                         if self._xu_try(feature, value, .8):
                             return
+        if value == "off":
+            raise NotLatched("the camera did not turn tracking off — try again")
         if feature == "ai":
             raise NotLatched("the camera did not keep tracking on — human modes "
                              "need someone in view")
@@ -268,13 +270,16 @@ class Camera:
             self._gesture = got
             return got is None or got == value
         key = "ai_mode" if feature == "ai" else feature
-        deadline, hits = time.monotonic() + patience, 0
-        while time.monotonic() < deadline:
+        start, hits, switching = time.monotonic(), 0, False
+        # A mode change in progress reads as "unknown". Leaving Group takes up to
+        # 3 s, so keep waiting while it does rather than calling it refused.
+        while time.monotonic() - start < (max(patience, 6) if switching else patience):
             time.sleep(.1)
             with self._device():
                 got = self.xu.decode_status()[key]
             # several matches in a row: a refused mode can show briefly
             hits = hits + 1 if got == value else 0
+            switching = str(got).startswith("unknown") or hits > 0
             if hits >= 4:
                 return True
         return False

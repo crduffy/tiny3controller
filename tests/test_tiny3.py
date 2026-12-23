@@ -25,8 +25,11 @@ class FakeCamera:
 
     def __init__(self):
         self.values = {cid: 0 for cid in web.ID_BY_KEY.values()}
-        self.moves, self.gone, self.latches = [], False, True
+        self.moves, self.gone, self.latches, self.slow = [], False, True, 0
         self.status = bytearray(60)
+
+    def settle(self, major, minor):
+        self.status[0x18], self.status[0x1C] = major, minor
 
     def ioctl(self, fd, req, arg=0, mutate=True):
         if self.gone:
@@ -54,7 +57,10 @@ class FakeCamera:
                 ctypes.memmove(arg.data, bytes(self.status), size)
             elif arg.selector == 6 and self.latches:
                 p = ctypes.string_at(arg.data, 4)
-                if p[0] == 0x16:
+                if p[0] == 0x16 and self.slow:
+                    self.status[0x18], self.status[0x1C] = 6, 0     # "switching"
+                    threading.Timer(self.slow, self.settle, p[2:4]).start()
+                elif p[0] == 0x16:
                     self.status[0x18], self.status[0x1C] = p[2], p[3]
                 elif p[0] == 0x04:
                     self.status[0x04] = {0: 0, 1: 6, 2: 15}[p[2]]
@@ -165,6 +171,12 @@ class Vendor(Base):
         with mock.patch.object(web, "IdleStream", Stream):
             code, r = self.call("/api/xu", {"feature": "fov", "value": "medium"})
         self.assertEqual((code, r["xu"]["fov"], hw.closed), (200, "medium", True))
+
+    def test_slow_switch_off_is_not_an_error(self):
+        self.track()
+        self.hw.slow = 2
+        code, r = self.call("/api/xu", {"feature": "ai", "value": "off"})
+        self.assertEqual((code, r["xu"]["ai"]), (200, "off"))
 
     def test_refusal_is_reported(self):
         self.hw.latches = False
