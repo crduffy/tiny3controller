@@ -16,7 +16,7 @@ pan/tilt/zoom HUD is shown at the top of the page.
 
 - **PTZ pad** — hold a direction (8-way) to move; `⌂` re-centers. Speed
   selector: Slow / Normal / Fast.
-- **Keyboard** — arrows move, `+`/`−` zoom, `C` centers, `1`–`4` recall a
+- **Keyboard** — arrows move (or adjust a slider while one has focus), `+`/`−` zoom, `C` centers, `1`–`4` recall a
   preset, `Shift+1`–`4` saves one. The digit keys match by physical key, so
   they work on any keyboard layout and on the numeric keypad.
 - **Sliders** — drag, or click the number to type an exact value;
@@ -37,9 +37,17 @@ pan/tilt/zoom HUD is shown at the top of the page.
   pan/tilt while tracking, so a preset saved then would record stale
   coordinates. **Zoom stays live on purpose**: it doesn't compete with the
   tracker for pan/tilt.
-  Note these are UI-level guards — the HTTP API itself still accepts absolute
-  pan/tilt writes, so a script or a second client can override them.
+  The HTTP API enforces the same rule: moves, preset recall and preset save
+  answer `409` while tracking is on, so scripts can't fight the tracker either.
+- **Settings the camera refuses** — the firmware silently ignores some changes:
+  field of view and tracking only take while video is flowing, and the human
+  tracking modes drop out when nobody is in view. The server checks that each
+  change held. If the camera is idle it streams for a moment (the camera light
+  comes on) and retries, and if the change still doesn't hold the page says why.
 - The page polls the camera every 2.5 s, so changes made by other apps show up.
+- **Unplugging** — the page shows a "camera disconnected" banner, and controls
+  return by themselves after a replug. The server also starts without a camera
+  and waits for one.
 
 ### Live preview
 
@@ -109,12 +117,31 @@ python3 tiny3_web.py                       # auto-detect OBSBOT, serve on 127.0.
 python3 tiny3_web.py --host 0.0.0.0        # also reachable from your phone/LAN
 python3 tiny3_web.py --device /dev/video4 --port 8099
 python3 tiny3_web.py --port 0              # let the OS pick any open port
+python3 tiny3_web.py --allow-host cam.lan  # also answer to this host name
 ```
 
 If the chosen port is busy, the next free port is used automatically (and
 printed at startup). The actual URL is always shown in the console.
 
+### Who can send commands
+
+Requests from other websites are refused (`Origin` must match the page's own
+address), and the server only answers to `localhost`, IP addresses, this
+machine's host name and names given with `--allow-host`. Scripts and `curl` work
+as before. There is no login: with `--host 0.0.0.0`, anyone on your network can
+control the camera.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests      # no camera needed
+```
+
 ## Permissions
+
+On a desktop login, systemd usually grants the active user access already
+(`getfacl /dev/video4` shows a `user:` entry). Otherwise:
+
 
 The camera node (`/dev/video4`) is owned by `root:video`. Either add yourself to
 the `video` group:
@@ -137,6 +164,14 @@ SUBSYSTEM=="video4linux", ATTRS{idVendor}=="3564", ATTRS{idProduct}=="ff02", MOD
 - Control ranges are queried at runtime, so the UI sliders auto-scale and
   controls made *inactive* by an auto mode (e.g. manual focus while auto-focus
   is on) are greyed out and skipped on preset restore.
+- Pan/tilt always goes out as one combined `VIDIOC_S_EXT_CTRLS` write. Written
+  separately, the second axis is often lost. The firmware also doesn't take a
+  lone 0 literally (it reuses an older target for that axis), so such moves are
+  preceded by a doubled `(0,0)`. The camera reports the requested position even
+  when it went elsewhere, so check changes to `Camera.move` by looking at the
+  picture, not at the read-back.
+- Presets are written to a temporary file and renamed into place. A damaged
+  presets file is kept as `tiny3_presets.json.damaged-<time>`, not overwritten.
 - Pan/tilt movement steps the **absolute** pan/tilt targets while a direction
   is held (the camera glides to each target). The Tiny 3's continuous-speed
   controls are deliberately *not* used: the firmware never reports positions

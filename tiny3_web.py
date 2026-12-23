@@ -12,14 +12,21 @@ Then open http://localhost:8080  (or http://<this-pc-ip>:8080 from your phone).
 """
 
 import argparse
+import ctypes
 import errno
 import fcntl
 import glob
+import ipaddress
 import json
 import os
+import re
+import socket
 import struct
 import threading
+import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 from tiny3_xu import Tiny3XU, AI_MODES, FOV_MODES
 
@@ -37,6 +44,13 @@ VIDIOC_QUERYCTRL = _iowr(36, 68)   # struct v4l2_queryctrl  (68 bytes)
 VIDIOC_QUERYMENU = _iowr(37, 44)   # struct v4l2_querymenu  (44 bytes, packed)
 VIDIOC_G_CTRL    = _iowr(27, 8)    # struct v4l2_control    (8 bytes)
 VIDIOC_S_CTRL    = _iowr(28, 8)
+# struct v4l2_ext_controls holds a pointer, so its size follows the platform.
+_EXT_CTRLS_FMT = "@IIIiIP"         # which, count, error_idx, request_fd, reserved, *controls
+_EXT_CTRL_FMT  = "=IIIq"           # id, size, reserved2, value64 (packed)
+VIDIOC_S_EXT_CTRLS = _iowr(72, struct.calcsize(_EXT_CTRLS_FMT))
+
+# errnos meaning "the device behind this fd is gone" (unplugged or re-enumerated)
+_GONE = (errno.ENODEV, errno.ENXIO, errno.EBADF)
 
 # struct v4l2_control { __u32 id; __s32 value; }
 _CTRL_FMT  = "=Ii"
@@ -90,22 +104,99 @@ class PresetStoreError(Exception):
     """The presets file could not be written."""
 
 
+class CameraGone(Exception):
+    """No camera is reachable right now (unplugged, or not permitted)."""
+
+
+class TrackingActive(Exception):
+    """AI tracking owns the gimbal, so a manual move was refused."""
+
+
+class NotLatched(Exception):
+    """The camera accepted a write but did not keep the setting."""
+
+
 class Camera:
-    def __init__(self, device):
+    """One OBSBOT, opened on demand and re-opened after an unplug.
+
+    `device` pins a node; None means auto-detect, which matters after a replug
+    because the camera can come back under a different /dev/videoN.
+    """
+
+    RETRY_SECONDS = 1.0         # how often to look for a missing camera
+
+    def __init__(self, device=None):
+        self._pinned = device
         self.device = device
-        self.fd = os.open(device, os.O_RDWR)
+        self.fd = None
+        self.xu = None
         # The fd is shared across request-handler threads; serialize all ioctls.
-        self._lock = threading.Lock()
-        self.xu = Tiny3XU(self.fd)
+        # Re-entrant because opening the camera happens inside a locked section.
+        self._lock = threading.RLock()
+        # Held for a whole multi-step vendor change, which can take seconds; kept
+        # apart from _lock so status polls are not blocked meanwhile.
+        self._xu_change = threading.Lock()
+        self._zeroed = set()        # axes at 0 in the last move (see move())
+        self._moved_at = -1e9
+        self._next_try = 0.0
+        self._why = "camera not connected"
         # Gesture state lives behind a request/response RPC that occasionally
         # doesn't answer. Kept only as the last reading for debugging -- it is
         # never served to clients in place of a fresh one (see xu_status).
         self._gesture = None
 
+    # -- connection -------------------------------------------------------------
+    @contextmanager
+    def _device(self):
+        """Lock the camera and make sure it is open; turn a dead fd into CameraGone."""
+        with self._lock:
+            if self.fd is None:
+                self._open()
+            try:
+                yield self.fd
+            except OSError as e:
+                if e.errno in _GONE:
+                    self.close()
+                    self._why = "camera disconnected"
+                    raise CameraGone(self._why) from e
+                raise
+
+    def _open(self):
+        now = time.monotonic()
+        if now < self._next_try:
+            raise CameraGone(self._why)
+        self._next_try = now + self.RETRY_SECONDS
+        node, why = (self._pinned, None) if self._pinned else locate_obsbot()
+        if node is None:
+            self._why = why
+            raise CameraGone(why)
+        try:
+            self.fd = os.open(node, os.O_RDWR)
+        except OSError as e:
+            self._why = f"cannot open {node}: {e.strerror}"
+            raise CameraGone(self._why) from e
+        self.device, self.xu, self._next_try = node, Tiny3XU(self.fd), 0.0
+
+    def connected(self):
+        """True if the camera answers. Opens or re-opens it when needed."""
+        try:
+            with self._device() as fd:
+                buf = bytearray(struct.pack(_QUERY_FMT, ID_BY_KEY["zoom"], 0, b"", 0, 0, 0, 0, 0))
+                fcntl.ioctl(fd, VIDIOC_QUERYCTRL, buf, True)
+            return True
+        except CameraGone:
+            return False
+        except OSError:
+            return True         # it answered, just not usefully
+
+    def why_gone(self):
+        return self._why
+
+    # -- vendor features --------------------------------------------------------
     def xu_status(self):
         """Vendor-feature state, or None if the XU doesn't answer."""
         try:
-            with self._lock:
+            with self._device():
                 st = self.xu.decode_status()
                 gesture = self.xu.get_gesture_param("master", retries=5)
         except OSError:
@@ -121,39 +212,165 @@ class Camera:
                 "ai_modes": UI_AI_MODES, "fov_modes": list(FOV_MODES)}
 
     def xu_set(self, feature, value):
-        with self._lock:
+        """Change a vendor feature and confirm the camera kept it.
+
+        Raises NotLatched when it did not: the firmware accepts writes it then
+        ignores (FOV while idle, human tracking with nobody in view).
+        """
+        if feature == "ai":
+            if value not in UI_AI_MODES:
+                raise ValueError(f"unknown AI mode {value!r}")
+        elif feature == "fov":
+            if value not in FOV_MODES:
+                raise ValueError(f"unknown FOV {value!r}")
+        elif feature in ("hdr", "face_ae", "gesture", "voice"):
+            value = bool(value)
+        else:
+            raise ValueError(f"unknown feature {feature!r}")
+        with self._xu_change:
+            if self._xu_try(feature, value, 1.2):
+                return
+            # FOV and tracking only latch while video is flowing. If nobody is
+            # streaming, run the camera ourselves for a moment and try again.
+            if feature in ("ai", "fov") and value != "off":
+                with self._awake() as woke:
+                    deadline = time.monotonic() + 5
+                    while woke and time.monotonic() < deadline:
+                        if self._xu_try(feature, value, .8):
+                            return
+        if feature == "ai":
+            raise NotLatched("the camera did not keep tracking on — human modes "
+                             "need someone in view")
+        raise NotLatched(f"the camera did not keep the new {feature} setting")
+
+    def _xu_write(self, feature, value):
+        with self._device():
             if feature == "ai":
-                if value not in UI_AI_MODES:
-                    raise ValueError(f"unknown AI mode {value!r}")
                 self.xu.set_ai_mode(value)
             elif feature == "fov":
-                if value not in FOV_MODES:
-                    raise ValueError(f"unknown FOV {value!r}")
                 self.xu.set_fov(value)
-            elif feature == "hdr":
-                self.xu.set_hdr(bool(value))
-            elif feature == "face_ae":
-                self.xu.set_face_ae(bool(value))
             elif feature == "gesture":
-                self.xu.set_gesture(bool(value))
-                self._gesture = bool(value)
-            elif feature == "voice":
-                self.xu.set_voice(bool(value))
+                self.xu.set_gesture(value)
             else:
-                raise ValueError(f"unknown feature {feature!r}")
+                getattr(self.xu, "set_" + feature)(value)
+
+    def _xu_try(self, feature, value, patience):
+        """Write once, then watch the read-back. True once it holds."""
+        self._xu_write(feature, value)
+        if feature == "gesture":
+            # its read-back sometimes gives no answer; only a definite
+            # contradiction counts as a failure
+            for _ in range(3):
+                with self._device():
+                    got = self.xu.get_gesture_param("master", retries=5)
+                if got is not None:
+                    break
+            self._gesture = got
+            return got is None or got == value
+        key = "ai_mode" if feature == "ai" else feature
+        deadline, hits = time.monotonic() + patience, 0
+        while time.monotonic() < deadline:
+            time.sleep(.1)
+            with self._device():
+                got = self.xu.decode_status()[key]
+            # several matches in a row: a refused mode can show briefly
+            hits = hits + 1 if got == value else 0
+            if hits >= 4:
+                return True
+        return False
+
+    @contextmanager
+    def _awake(self):
+        """Stream into unread buffers so the camera wakes up. Yields False if
+        another program is already streaming (so it is awake regardless)."""
+        with self._device():
+            node = self.device
+        try:
+            stream = IdleStream(node)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            stream.close()
+
+    def tracking(self):
+        """True if AI tracking is steering; False if off or unreadable."""
+        for _ in range(6):
+            try:
+                with self._device():
+                    mode = self.xu.decode_status()["ai_mode"]
+            except (OSError, IndexError):
+                return False
+            if not mode.startswith("unknown"):     # transient while switching
+                return mode != "off"
+            time.sleep(.1)
+        return True
+
+    # -- pan/tilt ---------------------------------------------------------------
+    def move(self, pan=None, tilt=None):
+        """Move to an absolute position; an omitted axis stays where it is.
+
+        Measured on hardware 2026-12-23, by photographing where it ends up (the
+        camera *reports* the requested position either way, so a read-back
+        cannot catch any of this):
+
+          * Both axes must go out in one request; written separately, the second
+            is often lost.
+          * An axis commanded to 0 is not taken literally. The firmware reuses an
+            older target for that axis, and repeating the command does not help.
+            Sending (0,0) twice first clears the remembered target. Sent back to
+            back, that causes no visible detour.
+        """
+        if self.tracking():
+            raise TrackingActive()
+        want = {}
+        for key, value in (("pan", pan), ("tilt", tilt)):
+            cid = ID_BY_KEY[key]
+            if value is None:
+                value = self.get(cid)
+                if value is None:
+                    raise OSError(errno.EIO, f"cannot read {key}")
+            want[key] = self._clamp(cid, value)
+        target = (want["pan"], want["tilt"])
+        zero = {i for i, v in enumerate(target) if v == 0}
+        with self._device() as fd:
+            now = time.monotonic()
+            # Within one held move the axis is already settled at 0; priming on
+            # every tick would only risk a twitch.
+            primed = now - self._moved_at < 1.0 and zero <= self._zeroed
+            for pos in ([target] if primed or not zero
+                        else [(0, 0), (0, 0), target, target]):
+                self._write_pan_tilt(fd, *pos)
+            self._zeroed, self._moved_at = zero, now
+        return {k: self.get(ID_BY_KEY[k]) for k in want}
+
+    @staticmethod
+    def _write_pan_tilt(fd, pan, tilt):
+        ctrls = ctypes.create_string_buffer(
+            struct.pack(_EXT_CTRL_FMT, ID_BY_KEY["pan"], 0, 0, pan)
+            + struct.pack(_EXT_CTRL_FMT, ID_BY_KEY["tilt"], 0, 0, tilt))
+        head = bytearray(struct.pack(_EXT_CTRLS_FMT, 0, 2, 0, 0, 0,
+                                     ctypes.addressof(ctrls)))
+        fcntl.ioctl(fd, VIDIOC_S_EXT_CTRLS, head, True)
 
     def close(self):
-        try:
-            os.close(self.fd)
-        except OSError:
-            pass
+        with self._lock:
+            if self.fd is not None:
+                try:
+                    os.close(self.fd)
+                except OSError:
+                    pass
+            self.fd = self.xu = None
 
+    # -- standard controls ------------------------------------------------------
     def query(self, cid):
         """Return dict(min,max,step,default,type,name,flags) or None if absent."""
         buf = bytearray(struct.pack(_QUERY_FMT, cid, 0, b"", 0, 0, 0, 0, 0))
         try:
-            with self._lock:
-                fcntl.ioctl(self.fd, VIDIOC_QUERYCTRL, buf, True)
+            with self._device() as fd:
+                fcntl.ioctl(fd, VIDIOC_QUERYCTRL, buf, True)
         except OSError:
             return None
         _id, ctype, name, mn, mx, step, dflt, flags = struct.unpack(_QUERY_FMT, bytes(buf))
@@ -173,8 +390,8 @@ class Camera:
         for idx in range(mn, mx + 1):
             buf = bytearray(struct.pack(_QMENU_FMT, cid, idx, b"", 0))
             try:
-                with self._lock:
-                    fcntl.ioctl(self.fd, VIDIOC_QUERYMENU, buf, True)
+                with self._device() as fd:
+                    fcntl.ioctl(fd, VIDIOC_QUERYMENU, buf, True)
             except OSError:
                 continue  # gap in the menu (e.g. exposure_auto only has 1 and 3)
             _id, _idx, name, _res = struct.unpack(_QMENU_FMT, bytes(buf))
@@ -184,14 +401,14 @@ class Camera:
     def get(self, cid):
         buf = bytearray(struct.pack(_CTRL_FMT, cid, 0))
         try:
-            with self._lock:
-                fcntl.ioctl(self.fd, VIDIOC_G_CTRL, buf, True)
+            with self._device() as fd:
+                fcntl.ioctl(fd, VIDIOC_G_CTRL, buf, True)
         except OSError:
             return None
         _id, val = struct.unpack(_CTRL_FMT, bytes(buf))
         return val
 
-    def set(self, cid, value):
+    def _clamp(self, cid, value):
         # Clamp to the control's advertised range before writing. The driver
         # clamps most controls itself, but not all of them treat the value as
         # signed: zoom_absolute reads a negative as a large unsigned number and
@@ -207,10 +424,17 @@ class Camera:
         q = self.query(cid)
         if q:
             value = max(q["min"], min(q["max"], value))
+        return value
+
+    def set(self, cid, value):
+        for key in ("pan", "tilt"):         # must go through the combined write
+            if cid == ID_BY_KEY[key]:
+                return self.move(**{key: value})[key]
+        value = self._clamp(cid, value)
         buf = bytearray(struct.pack(_CTRL_FMT, cid, value))
         try:
-            with self._lock:
-                fcntl.ioctl(self.fd, VIDIOC_S_CTRL, buf, True)
+            with self._device() as fd:
+                fcntl.ioctl(fd, VIDIOC_S_CTRL, buf, True)
         except OSError as e:
             if e.errno == errno.EACCES:
                 raise InactiveControl(cid) from e
@@ -240,60 +464,151 @@ class Camera:
 # Software presets (Option-1: store/restore values; no XU needed)
 # ---------------------------------------------------------------------------
 
-def load_presets():
-    """Presets normalized to {slot: {"name": str, "values": {key: val}}}."""
-    try:
-        with open(PRESETS_FILE) as f:
-            raw = json.load(f)
-    except (OSError, ValueError):
-        return {}
+_presets_lock = threading.Lock()        # held across every read-modify-write
+
+
+def _parse_presets(raw):
+    """Normalize to {slot: {"name": str, "values": {key: val}}}."""
+    if not isinstance(raw, dict):
+        raise ValueError("not a JSON object")
     out = {}
     for slot, p in raw.items():
         if not isinstance(p, dict):
             continue
         if "values" in p:
-            out[slot] = {"name": p.get("name") or "", "values": p["values"]}
+            if isinstance(p["values"], dict):
+                out[slot] = {"name": str(p.get("name") or ""), "values": p["values"]}
         else:  # legacy flat format
             out[slot] = {"name": "", "values": p}
     return out
 
+
+def load_presets():
+    """Presets for display and recall; a missing or damaged file reads as empty."""
+    try:
+        with open(PRESETS_FILE) as f:
+            return _parse_presets(json.load(f))
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def load_presets_for_update():
+    """Like load_presets, but never lets a save destroy what it couldn't read:
+    a damaged file is moved aside first, an unreadable one refuses the save."""
+    try:
+        with open(PRESETS_FILE) as f:
+            return _parse_presets(json.load(f))
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        raise PresetStoreError(e.strerror or str(e)) from e
+    except (ValueError, RecursionError):
+        backup = f"{PRESETS_FILE}.damaged-{time.strftime('%Y%m%d-%H%M%S')}"
+        try:
+            os.replace(PRESETS_FILE, backup)
+        except OSError as e:
+            raise PresetStoreError(e.strerror or str(e)) from e
+        print(f"presets file was damaged; kept as {backup}", flush=True)
+        return {}
+
+
 def save_presets(p):
+    # Write beside the file and rename, so a crash mid-write cannot truncate it.
     # Wrap disk failures in their own type. A read-only presets file raises
     # PermissionError, which is an OSError with errno EACCES -- exactly what the
     # driver raises for an inactive control -- so without this the handler would
     # answer a disk problem with "control is inactive".
+    tmp = PRESETS_FILE + ".tmp"
     try:
-        with open(PRESETS_FILE, "w") as f:
+        with open(tmp, "w") as f:
             json.dump(p, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, PRESETS_FILE)
     except OSError as e:
         raise PresetStoreError(e.strerror or str(e)) from e
+
+
+def preset_slot(data):
+    slot = str(data.get("slot"))
+    if not re.fullmatch(r"[1-9][0-9]?", slot):
+        raise ValueError("slot must be a number from 1 to 99")
+    return slot
 
 
 # ---------------------------------------------------------------------------
 # Device auto-detection
 # ---------------------------------------------------------------------------
 
-def find_obsbot():
-    """Return the first /dev/videoN whose sysfs name mentions OBSBOT and has PTZ."""
+def locate_obsbot():
+    """Return (node, None), or (None, reason) when no usable OBSBOT is found.
+
+    The camera registers several nodes; the one we want has pan/tilt.
+    """
+    reason = "no OBSBOT camera found"
     nodes = sorted(glob.glob("/dev/video*"),
                    key=lambda p: int("".join(filter(str.isdigit, p)) or 0))
     for node in nodes:
-        n = os.path.basename(node)
         try:
-            with open(f"/sys/class/video4linux/{n}/name") as f:
-                name = f.read().strip()
+            with open(f"/sys/class/video4linux/{os.path.basename(node)}/name") as f:
+                if "obsbot" not in f.read().lower():
+                    continue
+            fd = os.open(node, os.O_RDWR)
+        except PermissionError:
+            reason = f"no permission to open {node} (see Permissions in the README)"
+            continue
         except OSError:
             continue
-        if "obsbot" in name.lower():
-            try:
-                cam = Camera(node)
-                ok = cam.query(0x009A0908) is not None  # pan_absolute present?
-                cam.close()
-                if ok:
-                    return node
-            except OSError:
-                continue
-    return None
+        try:
+            fcntl.ioctl(fd, VIDIOC_QUERYCTRL, bytearray(
+                struct.pack(_QUERY_FMT, ID_BY_KEY["pan"], 0, b"", 0, 0, 0, 0, 0)), True)
+            return node, None
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+    return None, reason
+
+
+def find_obsbot():
+    """The OBSBOT's /dev/videoN, or None. (Also used by external scripts.)"""
+    return locate_obsbot()[0]
+
+
+class IdleStream:
+    """Run the camera without reading any frames.
+
+    The firmware ignores some settings unless video is flowing. Raises OSError
+    (EBUSY) if another program is already streaming.
+    """
+    _BUF = 88                                   # sizeof(struct v4l2_buffer), 64-bit
+    REQBUFS   = _iowr(8, 20)
+    QBUF      = _iowr(15, _BUF)
+    STREAMON  = (_IOC_WRITE << 30) | (4 << 16) | (ord("V") << 8) | 18
+    STREAMOFF = (_IOC_WRITE << 30) | (4 << 16) | (ord("V") << 8) | 19
+    _CAPTURE, _MMAP = 1, 1
+
+    def __init__(self, node):
+        self.fd = os.open(node, os.O_RDWR)
+        try:
+            req = bytearray(struct.pack("=III8x", 4, self._CAPTURE, self._MMAP))
+            fcntl.ioctl(self.fd, self.REQBUFS, req, True)
+            for i in range(struct.unpack_from("=I", req)[0]):
+                buf = bytearray(self._BUF)
+                struct.pack_into("=II", buf, 0, i, self._CAPTURE)
+                struct.pack_into("=I", buf, 60, self._MMAP)      # .memory
+                fcntl.ioctl(self.fd, self.QBUF, buf, True)
+            fcntl.ioctl(self.fd, self.STREAMON, struct.pack("=i", self._CAPTURE))
+        except OSError:
+            os.close(self.fd)
+            raise
+
+    def close(self):
+        try:
+            fcntl.ioctl(self.fd, self.STREAMOFF, struct.pack("=i", self._CAPTURE))
+        except OSError:
+            pass
+        os.close(self.fd)
 
 
 # ---------------------------------------------------------------------------
@@ -302,20 +617,62 @@ def find_obsbot():
 
 class Handler(BaseHTTPRequestHandler):
     cam = None  # set in main()
+    allowed_hosts = {"localhost", socket.gethostname().lower(),
+                     socket.gethostname().lower() + ".local"}
 
     def log_message(self, *a):
         pass  # quiet
 
     def _json(self, obj, code=200):
-        body = json.dumps(obj).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._reply(code, "application/json", json.dumps(obj).encode())
+
+    def _reply(self, code, ctype, body):
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Frame-Options", "DENY")     # no clickjacking
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # The client left. Swallowed here so do_POST cannot mistake it for a
+            # camera error and try to answer a second time.
+            self.close_connection = True
+
+    def _refuse_foreign(self):
+        """Answer 403 and return True unless the request is ours to serve.
+
+        Any page open in the browser can POST to localhost, so a browser request
+        must come from this page's own origin. Host is checked as well, or a
+        site could point its own DNS name at 127.0.0.1 and count as same-origin.
+        Scripts such as curl send no Origin and are unaffected.
+        """
+        host = self.headers.get("Host", "")
+        try:
+            name = (urlsplit("//" + host).hostname or "").lower()
+        except ValueError:
+            name = ""
+        ok = name in self.allowed_hosts or name.endswith(".localhost")
+        if not ok:
+            try:
+                ipaddress.ip_address(name)      # an address can't be re-pointed
+                ok = True
+            except ValueError:
+                pass
+        if not ok:
+            self._json({"error": "unrecognized host name (start with "
+                                 "--allow-host NAME to permit it)"}, 403)
+            return True
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.split("://", 1)[-1].lower() != host.lower():
+            self._json({"error": "cross-site request refused"}, 403)
+            return True
+        return False
 
     def _read_body(self):
         length = int(self.headers.get("Content-Length", 0))
+        if not 0 <= length <= 65536:
+            raise ValueError("request body is too large")
         if not length:
             return {}
         raw = self.rfile.read(length)
@@ -332,30 +689,27 @@ class Handler(BaseHTTPRequestHandler):
         return body
 
     def do_GET(self):
-        # Wrapped like do_POST: a short/garbled XU status buffer surfaces as an
-        # IndexError out of decode_status, and an unhandled one here drops the
-        # connection so the UI just reports "cannot reach server".
-        if self.path == "/" or self.path.startswith("/index"):
-            # Served outside the try: once the headers are out, a failed write
-            # means the client vanished, and answering again would be a second
-            # response on a committed socket.
-            body = INDEX_HTML.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+        if self._refuse_foreign():
             return
+        if self.path == "/" or self.path.startswith("/index"):
+            return self._reply(200, "text/html; charset=utf-8", INDEX_HTML.encode())
         if self.path != "/api/state":
             return self._json({"error": "not found"}, 404)
         # Only the state payload can raise: a short or garbled XU status buffer
         # surfaces as an IndexError out of decode_status, and an unhandled one
         # drops the connection so the UI just reports "cannot reach server".
         try:
-            payload = {"controls": self.cam.snapshot(),
-                       "presets": load_presets(),
-                       "xu": self.cam.xu_status(),
-                       "device": self.cam.device}
+            payload = {"connected": False, "controls": {}, "xu": None,
+                       "presets": load_presets()}
+            try:
+                if self.cam.connected():
+                    payload.update(controls=self.cam.snapshot(),
+                                   xu=self.cam.xu_status(), connected=True)
+            except CameraGone:          # unplugged part-way through
+                payload.update(controls={}, xu=None)
+            payload["device"] = self.cam.device
+            if not payload["connected"]:
+                payload["reason"] = self.cam.why_gone()
         except OSError as e:
             return self._json(
                 {"error": f"camera I/O error: {e.strerror or e}"}, 500)
@@ -364,7 +718,38 @@ class Handler(BaseHTTPRequestHandler):
                 {"error": f"internal error: {type(e).__name__}"}, 500)
         self._json(payload)
 
+    def _recall(self, saved):
+        """Apply a preset. One failed control never aborts the rest."""
+        if self.cam.tracking():
+            raise TrackingActive()
+        applied, errors = {}, {}
+        position = {k: saved[k] for k in ("pan", "tilt") if saved.get(k) is not None}
+        steps = []
+        if position:            # one combined move, see Camera.move
+            steps.append((position, lambda: self.cam.move(**position)))
+        # Auto toggles before the manual controls they lock; skip the manual
+        # ones a restored auto mode makes inactive.
+        for k in sorted(saved, key=lambda k: not k.endswith("_auto")):
+            if k in position or k not in ID_BY_KEY or saved[k] is None:
+                continue
+            if k == "focus" and saved.get("focus_auto"):
+                continue
+            # report what the camera actually took, not what was asked for --
+            # the driver clamps and step-rounds
+            steps.append(((k,), lambda k=k: {k: self.cam.set(ID_BY_KEY[k], saved[k])}))
+        for keys, step in steps:
+            try:
+                applied.update(step())
+            except InactiveControl:
+                errors.update(dict.fromkeys(keys, "inactive (its auto mode is on)"))
+            except (OSError, ValueError, TypeError, OverflowError, struct.error) as e:
+                # a hand-edited or legacy presets file can hold junk
+                errors.update(dict.fromkeys(keys, str(e)))
+        return {"applied": applied, "errors": errors}
+
     def do_POST(self):
+        if self._refuse_foreign():
+            return
         try:
             # inside the try: an unparseable body must come back as a 400, not
             # escape the handler and drop the connection with no response
@@ -382,10 +767,11 @@ class Handler(BaseHTTPRequestHandler):
             # never updates the reported pan/tilt, so the coordinate frame
             # silently desyncs and only a USB reset recovers it. The UI steps
             # absolute pan/tilt targets instead (see ptzTick in the page script).
+            if self.path == "/api/move":
+                return self._json(self.cam.move(data.get("pan"), data.get("tilt")))
 
             if self.path == "/api/center":
-                for k in ("pan", "tilt"):
-                    self.cam.set(ID_BY_KEY[k], 0)
+                self.cam.move(0, 0)
                 return self._json({"ok": True})
 
             if self.path == "/api/xu":
@@ -393,55 +779,46 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "xu": self.cam.xu_status()})
 
             if self.path == "/api/preset/save":
-                slot = str(data.get("slot"))
-                snap = {k: self.cam.get(ID_BY_KEY[k]) for k in PRESET_KEYS if k in ID_BY_KEY}
-                presets = load_presets()
-                old_name = presets.get(slot, {}).get("name", "")
-                presets[slot] = {"name": data.get("name") or old_name, "values": snap}
-                save_presets(presets)
+                slot = preset_slot(data)
+                # while tracking steers, the reported pan/tilt is stale
+                if self.cam.tracking():
+                    raise TrackingActive()
+                snap = {k: self.cam.get(ID_BY_KEY[k]) for k in PRESET_KEYS}
+                if snap["pan"] is None or snap["tilt"] is None:
+                    raise OSError(errno.EIO, "cannot read the camera position")
+                with _presets_lock:
+                    presets = load_presets_for_update()
+                    old_name = presets.get(slot, {}).get("name", "")
+                    name = str(data.get("name") or old_name)[:24]
+                    presets[slot] = {"name": name, "values": snap}
+                    save_presets(presets)
                 return self._json({"slot": slot, "saved": presets[slot]})
 
             if self.path == "/api/preset/rename":
-                slot = str(data.get("slot"))
-                presets = load_presets()
-                if slot not in presets:
-                    return self._json({"error": "empty slot"}, 404)
-                presets[slot]["name"] = str(data.get("name", ""))[:24]
-                save_presets(presets)
+                slot = preset_slot(data)
+                with _presets_lock:
+                    presets = load_presets_for_update()
+                    if slot not in presets:
+                        return self._json({"error": "empty slot"}, 404)
+                    presets[slot]["name"] = str(data.get("name", ""))[:24]
+                    save_presets(presets)
                 return self._json({"slot": slot, "name": presets[slot]["name"]})
 
             if self.path == "/api/preset/go":
-                slot = str(data.get("slot"))
+                slot = preset_slot(data)
                 presets = load_presets()
                 if slot not in presets:
                     return self._json({"error": "empty slot"}, 404)
-                saved = presets[slot]["values"]
-                # Apply auto/master toggles first; skip manual controls that the
-                # restored auto mode makes inactive; never let one failed control
-                # abort the rest of the restore.
-                order = sorted(saved, key=lambda k: 0 if k.endswith("_auto") else 1)
-                focus_auto_on = saved.get("focus_auto")
-                applied, errors = {}, {}
-                for k in order:
-                    v = saved[k]
-                    if k not in ID_BY_KEY or v is None:
-                        continue
-                    if k == "focus" and focus_auto_on:
-                        continue
-                    try:
-                        # report what the camera actually took, not what was
-                        # asked for -- the driver clamps and step-rounds
-                        applied[k] = self.cam.set(ID_BY_KEY[k], v)
-                    except InactiveControl:
-                        errors[k] = "inactive (its auto mode is on)"
-                    except (OSError, ValueError, TypeError,
-                            struct.error) as e:
-                        # a hand-edited or legacy presets file can hold junk;
-                        # record it and keep restoring the rest, as promised
-                        errors[k] = str(e)
-                return self._json({"slot": slot, "applied": applied, "errors": errors})
+                return self._json({"slot": slot, **self._recall(presets[slot]["values"])})
 
             return self._json({"error": "not found"}, 404)
+        except CameraGone as e:
+            return self._json({"error": str(e)}, 503)
+        except TrackingActive:
+            return self._json({"error": "AI tracking is steering — set it to Off "
+                                        "first"}, 409)
+        except NotLatched as e:
+            return self._json({"error": str(e)}, 409)
         except InactiveControl:
             # the driver refuses writes to a control its auto mode owns. Raised
             # only from Camera.set, so a disk EACCES can never land here.
@@ -458,7 +835,7 @@ class Handler(BaseHTTPRequestHandler):
             # pathologically nested JSON, ...
             msg = str(e)
             if not isinstance(e, ValueError) or "invalid literal" in msg \
-                    or "could not convert" in msg:
+                    or "cannot convert" in msg or "could not convert" in msg:
                 msg = "value must be a number"
             if isinstance(e, RecursionError):
                 msg = "request body is nested too deeply"
@@ -483,6 +860,7 @@ INDEX_HTML = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>OBSBOT Tiny 3 · Control Deck</title>
+<link rel="icon" href="data:,">
 <!-- No webfont link on purpose: this panel runs on localhost next to the
      camera and must not stall waiting on a font CDN when the machine is
      offline. The stacks below fall back through the platform's own faces. -->
@@ -727,6 +1105,11 @@ INDEX_HTML = r"""<!doctype html>
     border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:1px 6px;margin:0 1px}
   @media(hover:none){.kbd{display:none}}
 
+  /* ---------- camera missing ---------- */
+  #offline{display:none;position:relative;z-index:1;margin:14px auto 0;max-width:1144px;padding:11px 16px;
+    width:calc(100% - 32px);border-radius:10px;border:1px solid var(--warn);color:var(--warn);
+    background:rgba(255,180,84,.08);font-size:13px;text-align:center}
+
   /* ---------- toast ---------- */
   #toast{position:fixed;left:50%;bottom:22px;transform:translate(-50%,80px);z-index:50;
     font-family:var(--mono);font-size:12px;letter-spacing:.06em;max-width:88vw;
@@ -744,6 +1127,7 @@ INDEX_HTML = r"""<!doctype html>
   </div>
   <span class="status"><span class="dot" id="dot"></span><span id="dev">connecting…</span></span>
 </header>
+<div id="offline" role="alert"></div>
 <main class="deck">
   <section class="col-left">
     <div class="card">
@@ -845,11 +1229,11 @@ const GROUPS={focusexp:['focus_auto','focus','auto_exposure','exposure'],
 let toastT=null;
 function toast(msg,cls){ const t=$('#toast'); t.textContent=msg;
   t.className='show '+(cls||''); clearTimeout(toastT);
-  toastT=setTimeout(()=>t.className='',2200); }
+  toastT=setTimeout(()=>t.className='',cls==='err'?5000:2200); }
 const oops=e=>toast(e.message||String(e),'err');
 
 /* ---- live preview via the browser's own camera access (getUserMedia) ---- */
-let stream=null;
+let stream=null, previewLost=false;
 const vid=$('#preview'), pvmsg=$('#pvmsg'), camsel=$('#camsel'), pvtoggle=$('#pvtoggle'), live=$('#live');
 function pvShow(msg){ pvmsg.textContent=msg||''; pvmsg.style.display=msg?'flex':'none';
   if(msg) live.classList.remove('on'); }
@@ -877,6 +1261,9 @@ async function startPreview(deviceId){
     if(stream) stream.getTracks().forEach(t=>t.stop());
     stream=await navigator.mediaDevices.getUserMedia({
       video: deviceId?{deviceId:{exact:deviceId}}:{ width:{ideal:1280} }, audio:false });
+    previewLost=false;
+    stream.getVideoTracks()[0].onended=()=>{ stopPreview(); previewLost=true;
+      pvShow('The camera stopped sending video. It restarts when the camera is back.'); };
     vid.srcObject=stream; pvShow(''); pvtoggle.textContent='Stop'; live.classList.add('on');
     await listCams(stream.getVideoTracks()[0]?.getSettings().deviceId);
   }catch(e){
@@ -887,7 +1274,7 @@ async function startPreview(deviceId){
 }
 function stopPreview(){ if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}
   vid.srcObject=null; pvShow('Preview stopped.'); pvtoggle.textContent='Start'; }
-pvtoggle.onclick=()=> (stream?stopPreview():startPreview(camsel.value));
+pvtoggle.onclick=()=> (previewLost=false, stream?stopPreview():startPreview(camsel.value));
 camsel.onchange=()=> startPreview(camsel.value);
 
 /* ---- PTZ pad: hold to move (pointer or arrow keys), speed from segmented.
@@ -911,13 +1298,25 @@ function ptzTick(){
   // suppressed while an arrow key is held (held.size), so during a *keyboard*
   // hold the news arrives on key release, when move() re-guards anyway.
   if(aiActive()){ move(0,0); return; }
-  const stepsPerTick=speedFrac===1?7:speedFrac===.6?3:1;
+  const stepsPerTick=speedFrac===1?7:speedFrac===.6?3:1; let moved=false;
+  ['pan','tilt'].forEach(k=>{ if(TARGET[k]==null) TARGET[k]=ST[k]?.value??0; });
   [['pan',ptDir[0]],['tilt',ptDir[1]]].forEach(([k,d])=>{
     if(!d)return; const c=ST[k]; if(!c)return;
-    if(TARGET[k]==null) TARGET[k]=c.value??0;
     const v=Math.max(c.min,Math.min(c.max,TARGET[k]+d*stepsPerTick*(c.step||3600)));
-    if(v!==TARGET[k]){ TARGET[k]=v; c.value=v; setKey(k,v); updateHUD(); }
+    if(v!==TARGET[k]){ TARGET[k]=v; c.value=v; moved=true; }
   });
+  if(moved){ updateHUD(); sendMove(); }
+}
+// Both axes travel in one request (the camera drops one of two separate writes),
+// one request at a time: if ticks outpace the camera only the newest target is
+// sent next, so a late reply can never leave it at an older position.
+let moveBusy=false, moveNext=false;
+async function sendMove(){
+  if(moveBusy){ moveNext=true; return; }
+  moveBusy=true;
+  try{ do{ moveNext=false; await api('/api/move',{pan:TARGET.pan,tilt:TARGET.tilt}); }while(moveNext); }
+  catch(e){ move(0,0); oops(e); refresh(); }
+  finally{ moveBusy=false; }
 }
 function move(px,ty){ // px,ty in -1..1; (0,0) stops
   if(aiActive()&&(px||ty)){ toast('AI tracking is steering — set it to Off first','err'); return; }
@@ -973,6 +1372,7 @@ function sliderRow(c){
   lab.title='Double-click to reset to default ('+c.default+')';
   if(c.inactive){ const t=document.createElement('span'); t.className='autotag'; t.textContent='auto'; lab.append(t); }
   const inp=document.createElement('input'); inp.type='range';
+  inp.dataset.key=c.key;
   inp.min=c.min; inp.max=c.max; inp.step=c.step||1; inp.value=c.value??c.default;
   inp.disabled=!!c.inactive;
   const val=document.createElement('span'); val.className='val'; val.textContent=inp.value;
@@ -1025,8 +1425,12 @@ function row(c){                       // V4L2 types: 2=boolean, 3=menu
 }
 
 function renderGroup(target,keys){
-  const el=$('#'+target); el.innerHTML='';
+  const el=$('#'+target);
+  // rebuilding would drop keyboard focus mid-adjustment, so put it back after
+  const had=el.contains(document.activeElement)&&document.activeElement.dataset.key;
+  el.innerHTML='';
   keys.forEach(k=>{ const c=ST[k]; if(c){ c.key=k; el.append(row(c)); }});
+  if(had) el.querySelector(`input[data-key="${had}"]`)?.focus();
 }
 document.querySelectorAll('[data-reset]').forEach(b=>{
   b.onclick=async()=>{ const g=b.dataset.reset;
@@ -1073,14 +1477,20 @@ $('#zoom').oninput =()=>{ $('#zoom_v').textContent=$('#zoom').value+'%';
 const AI_LABELS={off:'Off',normal:'Human',upper:'Upper body',closeup:'Close-up',
                  headshot:'Head shot',lower:'Lower body',group:'Group'};
 const FOV_LABELS={wide:'Wide 86°',medium:'Med 78°',narrow:'Narrow 65°'};
+let xuSeq=0;
 function xuSet(feature,value){
+  const seq=++xuSeq;
   XU[feature]=value; renderXU();       // optimistic — the poll confirms
   return api('/api/xu',{feature,value}).then(r=>{
     // Show what the camera actually reports. Substituting the requested value
     // over an unconfirmed readback would render a failed write as a success.
     if(r.xu){ if(String(r.xu[feature]).startsWith('unknown')) r.xu[feature]=null; XU=r.xu; }
-    renderXU(); setTimeout(refresh,1600);   // re-read once the mode change settles
-  }).catch(e=>{oops(e);refresh();});
+    renderXU();
+    // Tracking can latch and then be dropped a moment later; say so if it is.
+    setTimeout(()=>refresh().then(()=>{
+      if(feature==='ai'&&value!=='off'&&xuSeq===seq&&XU&&XU.ai==='off')
+        toast('The camera turned tracking off again — is anyone in view?','err'); }),2500);
+  }).catch(e=>{oops(e);lastSnap='';refresh();});   // force a redraw: undo the optimistic state
 }
 function xuToggleRow(label,feature){
   const wrap=document.createElement('div'); wrap.className='row toggle-row';
@@ -1190,6 +1600,7 @@ function typing(){ const a=document.activeElement;
 document.addEventListener('keydown',e=>{
   if(typing())return;
   const d=KEYDIR[e.key];
+  if(d&&document.activeElement?.type==='range') return;   // a focused slider owns the arrows
   if(d){ e.preventDefault(); if(!held.has(d)){held.add(d);heldMove();} return; }
   if(e.repeat)return;
   if(e.key==='+'||e.key==='='){ e.preventDefault(); zoomStep(1); }
@@ -1214,13 +1625,19 @@ function updateHUD(){
   $('#t_tilt').textContent=deg(ST.tilt?.value);
   $('#t_zoom').textContent=ST.zoom?ST.zoom.value+'%':'–';
 }
-let lastSnap='';
+let lastSnap='', connected=true;
 function refresh(){
   return api('/api/state').then(s=>{
-    $('#dev').textContent=s.device; $('#dot').classList.add('ok');
+    const back=s.connected&&!connected; connected=s.connected;
+    $('#dot').classList.toggle('ok',connected);
+    $('#dev').textContent=connected?s.device:'camera disconnected';
+    $('#offline').textContent=connected?'':(s.reason||'camera disconnected')+' — controls return by themselves once it is back';
+    $('#offline').style.display=connected?'none':'block';
+    if(!connected){ if(ptTimer) move(0,0); }
+    if(back&&previewLost) startPreview();
     const snap=JSON.stringify([s.controls,s.presets,s.xu]);
     ST=s.controls; PRE=s.presets||{}; XU=s.xu;
-    if(!ptTimer){ TARGET.pan=ST.pan?.value; TARGET.tilt=ST.tilt?.value; }
+    if(!ptTimer&&!moveBusy){ TARGET.pan=ST.pan?.value; TARGET.tilt=ST.tilt?.value; }
     updateHUD();
     if(snap===lastSnap) return;         // nothing changed → don't rebuild the DOM
     lastSnap=snap;
@@ -1231,6 +1648,7 @@ function refresh(){
     renderPresets();
     renderXU();
   }).catch(e=>{
+    console.error(e);
     $('#dot').classList.remove('ok');
     $('#dev').textContent='cannot reach server';
   });
@@ -1266,13 +1684,14 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="bind host (use 0.0.0.0 for phone access)")
     ap.add_argument("--port", type=int, default=8080,
                     help="preferred port; if busy the next free one is used (0 = auto)")
+    ap.add_argument("--allow-host", action="append", default=[], metavar="NAME",
+                    help="extra host name the page may be opened under (repeatable)")
     args = ap.parse_args()
 
-    device = args.device or find_obsbot()
-    if not device:
-        raise SystemExit("No OBSBOT camera found. Pass --device /dev/videoN explicitly.")
-
-    Handler.cam = Camera(device)
+    Handler.allowed_hosts = Handler.allowed_hosts | {h.lower() for h in args.allow_host}
+    # A missing camera is not fatal: it may be plugged in, or finish booting, later.
+    Handler.cam = Camera(args.device)
+    found = Handler.cam.connected()
     srv = bind_server(args.host, args.port)
     actual_port = srv.server_address[1]
     url = f"http://{'localhost' if args.host in ('127.0.0.1', '0.0.0.0') else args.host}:{actual_port}"
@@ -1280,11 +1699,14 @@ def main():
     print(bar)
     if actual_port != args.port and args.port != 0:
         print(f"  NOTE: port {args.port} was busy — using {actual_port} instead.")
-    print(f"  OBSBOT Tiny 3 on {device}")
+    if found:
+        print(f"  OBSBOT Tiny 3 on {Handler.cam.device}")
+    else:
+        print(f"  Waiting for the camera: {Handler.cam.why_gone()}")
     print(f"  OPEN -> {url}")
     if args.host == "0.0.0.0":
         print("  (also reachable from your LAN/phone at http://<this-pc-ip>:%d)" % actual_port)
-    print(bar)
+    print(bar, flush=True)      # stdout is block-buffered under systemd
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
