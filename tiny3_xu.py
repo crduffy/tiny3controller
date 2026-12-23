@@ -314,6 +314,20 @@ class Tiny3XU:
                 self.set_gesture_param(name, on)
         self.set_gesture_param("master", on)
 
+    def holds(self, key, value, timeout=1.2):
+        """True once decode_status()[key] settles on value (4 reads in a row).
+
+        The firmware accepts writes it then ignores, so a write returning
+        without error says nothing about whether the setting took.
+        """
+        deadline, hits = time.monotonic() + timeout, 0
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            hits = hits + 1 if self.decode_status()[key] == value else 0
+            if hits >= 4:
+                return True
+        return False
+
     def decode_status(self):
         s = self.get_status()
         ai = {v: k for k, v in AI_MODES.items()}
@@ -395,9 +409,15 @@ def main():
                 print(f"  {off:04x}  " + " ".join(f"{x:02x}" for x in raw[off:off+16]))
         elif args.cmd == "ai":
             xu.set_ai_mode(args.mode)
+            if not xu.holds("ai_mode", args.mode):
+                raise SystemExit("AI tracking did not stay on that mode: human modes "
+                                 "need the camera streaming and someone in view")
             print(f"AI tracking -> {args.mode}")
         elif args.cmd == "fov":
             xu.set_fov(args.mode)
+            if not xu.holds("fov", args.mode):
+                raise SystemExit("FOV did not change: the camera only accepts it "
+                                 "while streaming")
             print(f"FOV -> {args.mode}")
         elif args.cmd == "hdr":
             xu.set_hdr(args.mode == "on")
